@@ -1,0 +1,746 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <title>GRID PULSE</title>
+  <meta name="description" content="One tap. One gap. How long can you survive the pulse?">
+  <meta property="og:title" content="GRID PULSE">
+  <meta property="og:description" content="One tap. One gap. How long can you survive the pulse?">
+  <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-4099346100621490" crossorigin="anonymous"></script>
+  <style>
+    *{margin:0;padding:0;box-sizing:border-box}
+    body{background:#000;display:flex;justify-content:center;align-items:center;min-height:100vh;overflow:hidden;font-family:'Courier New',monospace}
+    #wrap{position:relative;width:100%;max-width:420px;height:100vh;max-height:750px}
+    canvas{display:block;width:100%;height:100%}
+  </style>
+</head>
+<body>
+<div id="wrap"><canvas id="c"></canvas></div>
+<script>
+// ── Canvas setup ─────────────────────────────────────────────────────────────
+const canvas = document.getElementById('c');
+const ctx    = canvas.getContext('2d');
+const wrap   = document.getElementById('wrap');
+let W, H, DPR;
+function resize() {
+  DPR = window.devicePixelRatio || 1;
+  const r = wrap.getBoundingClientRect();
+  W = r.width; H = r.height;
+  canvas.width  = W * DPR;
+  canvas.height = H * DPR;
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+resize();
+window.addEventListener('resize', () => { resize(); });
+
+// ── Perspective constants ────────────────────────────────────────────────────
+// p = 0 → vanishing point (far, top of grid)
+// p = 1 → bottom of screen (closest to player)
+// Tile.p = the tile's NEAR edge (closest to player side)
+// Tile spans [p − TD, p] in progress space; as p increases, tile scrolls toward player
+const VP_YR  = 0.17;   // vanishing point Y ratio
+const FL_YR  = 0.90;   // floor Y ratio
+const HWR    = 0.43;   // half-width at floor ratio
+const TD     = 0.065;  // tile depth in progress space
+const ORB_P  = 0.68;   // orb's fixed progress position
+
+const screenY  = p => VP_YR * H + (FL_YR - VP_YR) * H * p;
+const halfW    = p => HWR * W * p;
+
+// ── Palette ──────────────────────────────────────────────────────────────────
+function gridHue(s) {
+  if (s <= 25)  return 220 - (s / 25) * 60;        // 220→160
+  if (s <= 60)  return 160 - ((s-25)/35) * 120;    // 160→40
+  if (s <= 120) return 40  - ((s-60)/60) * 40;     // 40→0
+  return 0;
+}
+function bgCSS(s) {
+  if (s <= 25)  return 'hsl(240,70%,12%)';
+  if (s <= 60)  return `hsl(${220-((s-25)/35)*60|0},60%,10%)`;
+  if (s <= 120) return `hsl(${30-((s-60)/60)*30|0},65%,8%)`;
+  return 'hsl(0,70%,8%)';
+}
+
+// ── Difficulty ───────────────────────────────────────────────────────────────
+function beatSec(s) {
+  if (s < 11)  return 2.5;
+  if (s < 26)  return 2.5 - (s-10)/15*0.7;
+  if (s < 51)  return 1.8 - (s-25)/25*0.3;
+  if (s < 81)  return 1.5 - (s-50)/30*0.3;
+  if (s < 121) return 1.2 - (s-80)/40*0.2;
+  return 1.0;
+}
+function scrollV(s)  { return 0.10 + Math.min(s,120)*0.001; }
+function gapW(s)     {
+  const base = TD;
+  return s < 121 ? base : base + ((s-120)/50)*base*0.8;
+}
+
+// ── Storage ──────────────────────────────────────────────────────────────────
+const K = { hi:'gp_hi', daily:'gp_daily', date:'gp_date', ses:'gp_ses' };
+let hiScore = 0, dailyBest = 0, sessionCount = 0;
+function loadStore() {
+  hiScore = +localStorage.getItem(K.hi) || 0;
+  const today = new Date().toDateString();
+  if (localStorage.getItem(K.date) !== today) {
+    dailyBest = 0; sessionCount = 0;
+    localStorage.setItem(K.date, today);
+    localStorage.setItem(K.daily, '0');
+    localStorage.setItem(K.ses,   '0');
+  } else {
+    dailyBest    = +localStorage.getItem(K.daily) || 0;
+    sessionCount = +localStorage.getItem(K.ses)   || 0;
+  }
+}
+function saveStore(s) {
+  if (s > hiScore)    { hiScore = s;    localStorage.setItem(K.hi,    hiScore); }
+  if (s > dailyBest)  { dailyBest = s;  localStorage.setItem(K.daily, dailyBest); }
+  sessionCount++;
+  localStorage.setItem(K.ses, sessionCount);
+}
+
+// ── Game state ────────────────────────────────────────────────────────────────
+let state = 'start'; // 'start' | 'playing' | 'gameover'
+let score, tiles, particles, speedLines;
+let pendingGaps; // { count, feint }[]
+let beatTimer;
+let orbScreenY, orbVY, orbJumping, orbCanLand, crossedGap;
+let combo, comboTimer, comboDisplay;
+let shakeX, shakeY, shakeAmt;
+let milestoneTimer, milestoneText;
+let goTimer, goCanRetry;
+let lastTS;
+
+const PHASES   = ['HEARTBEAT','DOUBLE TIME','STUTTER','FEINT','SEQUENCE','CASCADE'];
+const PHASE_AT = [0, 11, 26, 51, 81, 121];
+
+// ── Init ──────────────────────────────────────────────────────────────────────
+function init() {
+  score       = 0;
+  tiles       = [];
+  particles   = [];
+  speedLines  = [];
+  pendingGaps = [];
+  beatTimer   = beatSec(0);
+  orbScreenY  = screenY(ORB_P);
+  orbVY       = 0;
+  orbJumping  = false;
+  orbCanLand  = true;
+  crossedGap  = false;
+  combo       = 0; comboTimer = 0; comboDisplay = 0;
+  shakeX      = 0; shakeY = 0; shakeAmt = 0;
+  milestoneTimer = 0; milestoneText = '';
+  goTimer     = 0; goCanRetry = false;
+  lastTS      = null;
+
+  // seed initial solid tiles from p ≈ 0.005 to p ≈ 1.0
+  for (let p = 0.005; p <= 1.01; p += TD) {
+    tiles.push({ p, type: 'solid', state: 'normal' });
+  }
+}
+
+// ── Tile stream ───────────────────────────────────────────────────────────────
+function fillTiles() {
+  // find the smallest (farthest) tile p
+  let minP = Infinity;
+  for (const t of tiles) if (t.p < minP) minP = t.p;
+  if (minP === Infinity) minP = TD;
+
+  // fill from just behind minP back to −0.03
+  let np = minP - TD;
+  while (np > -0.04) {
+    // check no tile already near this slot
+    let exists = false;
+    for (const t of tiles) { if (Math.abs(t.p - np) < TD * 0.3) { exists = true; break; } }
+    if (!exists) {
+      // pop from pendingGaps?
+      let type = 'solid';
+      if (pendingGaps.length) {
+        const pg = pendingGaps[0];
+        type = pg.feint ? 'feint' : 'gap';
+        pg.count--;
+        if (pg.count <= 0) pendingGaps.shift();
+      }
+      tiles.push({ p: np, type, state: 'normal', crackPhase: 0 });
+    }
+    np -= TD;
+  }
+}
+
+function pruneTiles() {
+  tiles = tiles.filter(t => t.p < 1.15);
+}
+
+// ── Beat / gap spawn ──────────────────────────────────────────────────────────
+function fireBeat() {
+  const s = score;
+  const feint  = s >= 51 && Math.random() < 0.20;
+  const dbl    = !feint && s >= 26 && Math.random() < 0.25;
+  const seq    = !feint && s >= 81 && Math.random() < 0.35;
+  const count  = dbl ? 2 : 1;
+  pendingGaps.push({ count, feint });
+  if (seq) {
+    // second gap arrives one beat later
+    setTimeout(() => {
+      if (state === 'playing') pendingGaps.push({ count: 1, feint: false });
+    }, beatSec(s) * 550);
+  }
+}
+
+// ── Telegraph ────────────────────────────────────────────────────────────────
+// dist = ORB_P − tile.p  (positive → tile is behind orb / approaching)
+// Approaching: dist > 0; At orb: dist ∈ [0,TD]; Past: dist < 0
+function updateTileStates() {
+  for (const t of tiles) {
+    if (t.type !== 'gap' && t.type !== 'feint') continue;
+    const dist = ORB_P - t.p; // positive = tile has NOT yet reached orb
+    if (dist > 2*TD && dist <= 3*TD)   { t.state = 'flash'; }
+    else if (dist > TD && dist <= 2*TD){ t.state = 'crack'; t.crackPhase = Math.min(1,(3*TD-dist)/(TD)); }
+    else if (dist <= TD && dist > -TD)  { // tile AT or just past orb
+      if (t.type === 'feint') t.state = 'feint-close';
+      else                    t.state = 'open';
+    } else if (dist > 3*TD)             { t.state = 'normal'; }
+    // dist <= -TD: tile past orb, keep state
+  }
+}
+
+// ── Death / score check ───────────────────────────────────────────────────────
+function checkGapCrossing() {
+  // detect gap tiles fully past orb (tile.p > ORB_P + TD → gap cleared)
+  for (const t of tiles) {
+    if ((t.type === 'gap' || t.type === 'feint') && t.p > ORB_P + TD && !t._scored) {
+      t._scored = true;
+      // only score if we were actually over a gap (feints also score)
+      const old = score;
+      score++;
+      combo++;
+      comboTimer  = 1.5;
+      comboDisplay = combo;
+      checkMilestone(old, score);
+    }
+  }
+}
+
+function checkDeath() {
+  // gap tile at orb while on ground
+  if (orbJumping) return;
+  for (const t of tiles) {
+    if (t.type === 'gap' && t.state === 'open') {
+      const dist = ORB_P - t.p; // positive = approaching
+      // orb is inside the gap when: tile near edge (t.p) > ORB_P AND tile far edge (t.p-TD) < ORB_P
+      // i.e.  t.p > ORB_P  AND  t.p - TD < ORB_P
+      // i.e.  dist < 0  AND  dist > -TD
+      if (dist < 0 && dist > -TD) {
+        triggerGameOver(); return;
+      }
+    }
+  }
+}
+
+// ── Orb jump ──────────────────────────────────────────────────────────────────
+const GRAVITY    = () => H * 2.8;
+const JUMP_VY    = () => -H * 1.05;
+
+function jump() {
+  if (orbJumping || state !== 'playing') return;
+  orbJumping  = true;
+  orbCanLand  = false;
+  crossedGap  = false;
+  orbVY       = JUMP_VY();
+  spawnParticles('jump');
+  setTimeout(() => { orbCanLand = true; }, 180);
+}
+
+function updateOrb(dt) {
+  if (!orbJumping) return;
+  orbVY      += GRAVITY() * dt;
+  orbScreenY += orbVY * dt;
+  const gnd = screenY(ORB_P);
+  if (orbScreenY >= gnd && orbCanLand) {
+    orbScreenY = gnd;
+    orbVY      = 0;
+    orbJumping = false;
+    spawnParticles('land');
+  }
+}
+
+// ── Particles ─────────────────────────────────────────────────────────────────
+function spawnParticles(type) {
+  const cx = W / 2, cy = screenY(ORB_P);
+  const hue = gridHue(score);
+  if (type === 'jump') {
+    for (let i = 0; i < 8; i++) {
+      const a = Math.PI/2 + (Math.random()-0.5)*1.4;
+      const sp = 55 + Math.random()*80;
+      particles.push({ x:cx+(Math.random()-.5)*18, y:cy+10,
+        vx:Math.cos(a)*sp, vy:Math.sin(a)*sp, life:1, dec:3+Math.random(), r:2+Math.random()*3, hue });
+    }
+  } else if (type === 'land') {
+    particles.push({ x:cx, y:cy+6, ring:true, life:1, dec:4.5, r0:6, hue, perfect: combo >= 3 });
+  } else if (type === 'nearmiss') {
+    particles.push({ x:cx, y:cy+6, ring:true, life:1, dec:5.5, r0:W*0.45, hue:60, perfect:true, flash:true });
+  } else if (type === 'death') {
+    for (let i = 0; i < 14; i++) {
+      const a = Math.random()*Math.PI*2;
+      particles.push({ x:cx+(Math.random()-.5)*30, y:cy,
+        vx:Math.cos(a)*(40+Math.random()*80), vy:Math.sin(a)*(40+Math.random()*80),
+        life:1, dec:1.5+Math.random()*1.5, r:2+Math.random()*4, hue:0 });
+    }
+  }
+}
+
+function updateParticles(dt) {
+  for (const p of particles) p.life -= p.dec * dt;
+  particles = particles.filter(p => p.life > 0);
+}
+
+// ── Speed lines ───────────────────────────────────────────────────────────────
+function updateSpeedLines(dt) {
+  for (const s of speedLines) s.life -= s.dec * dt;
+  speedLines = speedLines.filter(s => s.life > 0);
+  if (score < 51 || speedLines.length >= 6) return;
+  if (Math.random() < 0.12) {
+    const side = Math.random() < 0.5 ? -1 : 1;
+    speedLines.push({
+      x:  W/2 + side*(W*0.3+Math.random()*W*0.08),
+      y:  screenY(0.3+Math.random()*0.45),
+      len:20+Math.random()*45, life:1, dec:4.5
+    });
+  }
+}
+
+// ── Screen shake ──────────────────────────────────────────────────────────────
+function triggerShake(mag) {
+  shakeAmt = mag;
+}
+function updateShake(dt) {
+  if (shakeAmt <= 0) { shakeX = 0; shakeY = 0; return; }
+  shakeX = (Math.random()-.5)*shakeAmt*2;
+  shakeY = (Math.random()-.5)*shakeAmt*2;
+  shakeAmt = Math.max(0, shakeAmt - dt*35);
+}
+
+// ── Milestone ─────────────────────────────────────────────────────────────────
+function checkMilestone(oldS, newS) {
+  for (let i = 0; i < PHASE_AT.length; i++) {
+    if (oldS < PHASE_AT[i] && newS >= PHASE_AT[i]) {
+      milestoneText  = PHASES[i];
+      milestoneTimer = 1.5;
+    }
+  }
+}
+
+// ── Game over ─────────────────────────────────────────────────────────────────
+function triggerGameOver() {
+  if (state !== 'playing') return;
+  state = 'gameover';
+  spawnParticles('death');
+  triggerShake(7);
+  saveStore(score);
+  setTimeout(() => { goCanRetry = true; }, 2000);
+}
+
+// ── Update ────────────────────────────────────────────────────────────────────
+function update(dt) {
+  const sv = scrollV(score);
+
+  // scroll tiles
+  for (const t of tiles) t.p += sv * dt;
+
+  // beat timer
+  beatTimer -= dt;
+  if (beatTimer <= 0) {
+    fireBeat();
+    beatTimer = beatSec(score);
+  }
+
+  // tile stream maintenance
+  fillTiles();
+  pruneTiles();
+
+  // telegraph states
+  updateTileStates();
+
+  // orb
+  updateOrb(dt);
+
+  // cross/death checks
+  checkGapCrossing();
+  checkDeath();
+
+  // combo decay
+  if (comboTimer > 0) { comboTimer -= dt; if (comboTimer <= 0) { combo = 0; comboDisplay = 0; } }
+
+  // milestone
+  if (milestoneTimer > 0) milestoneTimer -= dt;
+
+  // effects
+  updateParticles(dt);
+  updateSpeedLines(dt);
+  updateShake(dt);
+}
+
+// ── Draw grid ─────────────────────────────────────────────────────────────────
+function drawGrid(alpha, dx, dy) {
+  const hue = gridHue(score);
+  const vpx = W/2 + dx, vpy = VP_YR*H + dy;
+  const sorted = tiles.slice().sort((a,b) => a.p - b.p); // far→near
+
+  ctx.save();
+  ctx.globalAlpha = alpha;
+
+  for (const t of sorted) {
+    const p1 = t.p;          // near edge of tile
+    const p0 = t.p - TD;     // far edge of tile
+    if (p1 < 0 || p0 > 1.08) continue;
+
+    const y0 = screenY(Math.max(0,p0)) + dy;
+    const y1 = screenY(Math.min(1,p1)) + dy;
+    const w0 = halfW(Math.max(0,p0));
+    const w1 = halfW(Math.min(1,p1));
+
+    const drawTrap = (fill, stroke, lw) => {
+      ctx.fillStyle   = fill;
+      ctx.strokeStyle = stroke;
+      ctx.lineWidth   = lw;
+      ctx.beginPath();
+      ctx.moveTo(vpx-w0, y0); ctx.lineTo(vpx+w0, y0);
+      ctx.lineTo(vpx+w1, y1); ctx.lineTo(vpx-w1, y1);
+      ctx.closePath();
+      ctx.fill();
+      // bottom edge only (near edge)
+      ctx.beginPath(); ctx.moveTo(vpx-w1,y1); ctx.lineTo(vpx+w1,y1); ctx.stroke();
+    };
+
+    if (t.type === 'gap' && t.state === 'open') {
+      // void abyss
+      ctx.fillStyle = `hsl(${hue},60%,3%)`;
+      ctx.beginPath();
+      ctx.moveTo(vpx-w0,y0); ctx.lineTo(vpx+w0,y0);
+      ctx.lineTo(vpx+w1,y1); ctx.lineTo(vpx-w1,y1);
+      ctx.closePath(); ctx.fill();
+      // danger glow on edges
+      ctx.strokeStyle = `hsl(${hue},100%,35%)`;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.moveTo(vpx-w0,y0); ctx.lineTo(vpx-w1,y1); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(vpx+w0,y0); ctx.lineTo(vpx+w1,y1); ctx.stroke();
+      continue;
+    }
+
+    let fl = `hsl(${hue},15%,13%)`, st = `hsl(${hue},100%,45%)`, lw = 1;
+    if (t.state === 'flash') { fl = `hsl(${hue},80%,40%)`; st = `hsl(${hue},100%,85%)`; lw = 1.5; }
+    if (t.state === 'crack') { fl = `hsl(${hue},60%,20%)`; st = `hsl(${hue},100%,70%)`; lw = 1.5; }
+    if (t.state === 'feint-close') { fl = `hsl(${hue},40%,25%)`; st = `hsl(${hue},80%,60%)`; }
+    if (t.type === 'solid' && t.p > ORB_P - TD && t.p < ORB_P + TD) {
+      // tile under orb: slightly brighter
+      fl = `hsl(${hue},20%,18%)`;
+    }
+
+    drawTrap(fl, st, lw);
+
+    // crack lines
+    if (t.state === 'crack') {
+      const mx = vpx, my = (y0+y1)/2, hw = w1*0.7;
+      ctx.strokeStyle = `hsl(${hue},100%,88%)`; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(mx-hw*0.2,y0+2); ctx.lineTo(mx+hw*0.05,my); ctx.lineTo(mx-hw*0.1,y1-2); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(mx+hw*0.4,y0+2); ctx.lineTo(mx+hw*0.1,my); ctx.lineTo(mx+hw*0.3,y1-2); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(mx-hw*0.5,my-3); ctx.lineTo(mx-hw*0.1,my+2); ctx.stroke();
+    }
+  }
+
+  // rail lines
+  const fpy = FL_YR*H+dy;
+  ctx.strokeStyle = `hsl(${hue},100%,45%)`; ctx.lineWidth = 1.5;
+  ctx.globalAlpha = alpha * 0.9;
+  ctx.beginPath(); ctx.moveTo(vpx,vpy); ctx.lineTo(vpx-halfW(1),fpy); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(vpx,vpy); ctx.lineTo(vpx+halfW(1),fpy); ctx.stroke();
+
+  ctx.restore();
+}
+
+// ── Draw orb ──────────────────────────────────────────────────────────────────
+function drawOrb() {
+  const cx = W/2, cy = orbScreenY, r = 14;
+  const hue = gridHue(score);
+
+  // glow
+  ctx.save(); ctx.globalAlpha = 0.22;
+  ctx.fillStyle = `hsl(${hue},100%,70%)`;
+  ctx.beginPath(); ctx.arc(cx,cy,r+7,0,Math.PI*2); ctx.fill();
+  ctx.restore();
+
+  // body
+  const g = ctx.createRadialGradient(cx-3,cy-4,2,cx,cy,r);
+  g.addColorStop(0,`hsl(${hue},75%,88%)`);
+  g.addColorStop(1,`hsl(${hue},100%,48%)`);
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(cx,cy,r,0,Math.PI*2); ctx.fill();
+
+  // ground shadow when airborne
+  if (orbJumping) {
+    const gndY = screenY(ORB_P)+6;
+    const drop = gndY - cy;
+    const maxDrop = H*0.25;
+    const sc = Math.max(0.15, 1-drop/maxDrop);
+    ctx.save(); ctx.globalAlpha = 0.28*sc;
+    ctx.fillStyle = `hsl(${hue},60%,15%)`;
+    ctx.beginPath(); ctx.ellipse(cx,gndY,r*1.4*sc,r*0.35*sc,0,0,Math.PI*2); ctx.fill();
+    ctx.restore();
+  }
+}
+
+// ── Draw particles ────────────────────────────────────────────────────────────
+function drawParticles() {
+  for (const p of particles) {
+    ctx.save(); ctx.globalAlpha = Math.max(0,p.life);
+    if (p.ring) {
+      const rad = p.r0 * (1-p.life) * 3.2;
+      ctx.strokeStyle = p.perfect ? `hsl(55,100%,90%)` : `hsl(${p.hue},100%,65%)`;
+      ctx.lineWidth = p.flash ? 3.5 : 1.8;
+      ctx.beginPath(); ctx.ellipse(p.x,p.y,rad,rad*0.28,0,0,Math.PI*2); ctx.stroke();
+    } else {
+      const age = 1-p.life;
+      ctx.fillStyle = `hsl(${p.hue},100%,65%)`;
+      ctx.beginPath();
+      ctx.arc(p.x+p.vx*age*0.18, p.y+p.vy*age*0.18, Math.max(0.5,p.r*p.life), 0,Math.PI*2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+}
+
+// ── Draw speed lines ──────────────────────────────────────────────────────────
+function drawSpeedLines() {
+  const tempo = Math.min(1,(score-50)/70);
+  if (tempo <= 0) return;
+  const hue = gridHue(score);
+  for (const s of speedLines) {
+    ctx.save(); ctx.globalAlpha = s.life*0.38*tempo;
+    ctx.strokeStyle = `hsl(${hue},60%,78%)`; ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(s.x, s.y);
+    ctx.lineTo(s.x+(s.x>W/2?s.len:-s.len), s.y+s.len*0.3);
+    ctx.stroke(); ctx.restore();
+  }
+}
+
+// ── HUD ───────────────────────────────────────────────────────────────────────
+function drawHUD() {
+  const hue = gridHue(score);
+
+  // score (center top)
+  ctx.textAlign = 'center';
+  ctx.fillStyle = `hsl(${hue},100%,78%)`;
+  ctx.font = 'bold 32px "Courier New"';
+  ctx.fillText(score, W/2, 44);
+
+  ctx.font = '12px "Courier New"';
+  ctx.fillStyle = `hsl(${hue},55%,52%)`;
+  ctx.fillText(`BEST ${hiScore}`, W/2, 61);
+
+  // PB proximity
+  if (hiScore > 0 && score >= hiScore-5 && score < hiScore) {
+    ctx.fillStyle = `hsl(50,100%,72%)`; ctx.font = 'bold 11px "Courier New"';
+    ctx.fillText(`▲ PB ${hiScore}`, W/2, 76);
+  }
+
+  // top-right: daily + session
+  ctx.textAlign = 'right'; ctx.font = '11px "Courier New"';
+  ctx.fillStyle = `hsl(${hue},40%,48%)`;
+  ctx.fillText(`TODAY ${dailyBest}`, W-10, 20);
+  ctx.fillText(`SES ${sessionCount+1}`, W-10, 34);
+
+  // combo (appears ≥ 2, grows with tier)
+  if (comboDisplay >= 2) {
+    const fs = comboDisplay >= 5 ? 46 : comboDisplay >= 3 ? 34 : 26;
+    ctx.textAlign = 'center';
+    ctx.font = `bold ${fs}px "Courier New"`;
+    ctx.fillStyle = `hsl(55,100%,75%)`;
+    ctx.fillText(`×${comboDisplay}`, W/2, H*0.13);
+  }
+
+  // milestone flash
+  if (milestoneTimer > 0) {
+    const a = Math.min(1, milestoneTimer*2);
+    ctx.save(); ctx.globalAlpha = a;
+    ctx.textAlign = 'center'; ctx.font = 'bold 34px "Courier New"';
+    ctx.fillStyle = `hsl(${hue},100%,82%)`;
+    ctx.fillText(milestoneText, W/2, H*0.44);
+    ctx.restore();
+  }
+
+  // phase label (bottom left)
+  let phaseIdx = 0;
+  for (let i=PHASE_AT.length-1; i>=0; i--) if (score >= PHASE_AT[i]) { phaseIdx=i; break; }
+  ctx.textAlign = 'left'; ctx.font = '10px "Courier New"';
+  ctx.fillStyle = `hsl(${hue},35%,38%)`;
+  ctx.fillText(PHASES[phaseIdx], 10, H-12);
+
+  // challenge target
+  if (window._challenge > 0 && score <= window._challenge) {
+    ctx.textAlign = 'right'; ctx.font = 'bold 11px "Courier New"';
+    ctx.fillStyle = `hsl(30,100%,65%)`;
+    ctx.fillText(`BEAT ${window._challenge}`, W-10, H-12);
+  }
+}
+
+// ── Screens ───────────────────────────────────────────────────────────────────
+function drawStart() {
+  ctx.fillStyle = 'hsl(240,70%,12%)';
+  ctx.fillRect(0,0,W,H);
+
+  // static grid
+  const fakeScore = 0;
+  drawGrid(0.55,0,0);
+
+  // pulse ring
+  const t = Date.now()/1000;
+  const r = (Math.sin(t*1.8)+1)/2;
+  ctx.save(); ctx.globalAlpha = r*0.35;
+  ctx.strokeStyle = 'hsl(220,100%,65%)'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(W/2, screenY(ORB_P), 28+r*18, 0, Math.PI*2); ctx.stroke();
+  ctx.restore();
+  drawOrb();
+
+  ctx.textAlign = 'center';
+  ctx.fillStyle = 'hsl(220,100%,78%)'; ctx.font = 'bold 46px "Courier New"';
+  ctx.fillText('GRID',  W/2, H*0.27);
+  ctx.fillText('PULSE', W/2, H*0.27+56);
+
+  ctx.font = '14px "Courier New"'; ctx.fillStyle = 'hsl(220,55%,62%)';
+  ctx.fillText('tap to jump the gap', W/2, H*0.52);
+
+  if (window._challenge > 0) {
+    ctx.fillStyle = 'hsl(30,100%,65%)'; ctx.font = 'bold 13px "Courier New"';
+    ctx.fillText(`CHALLENGE: BEAT ${window._challenge}`, W/2, H*0.58);
+  }
+
+  if (Math.sin(Date.now()/400) > 0) {
+    ctx.fillStyle = 'hsl(220,100%,82%)'; ctx.font = 'bold 16px "Courier New"';
+    ctx.fillText('TAP TO START', W/2, H*0.65);
+  }
+  if (hiScore > 0) {
+    ctx.font = '12px "Courier New"'; ctx.fillStyle = 'hsl(220,45%,52%)';
+    ctx.fillText(`BEST  ${hiScore}`, W/2, H*0.75);
+  }
+}
+
+function drawGameOver() {
+  const hue = gridHue(score);
+  ctx.fillStyle = bgCSS(score); ctx.fillRect(0,0,W,H);
+  drawGrid(0.20,0,0);
+
+  ctx.textAlign = 'center';
+  ctx.fillStyle = 'hsl(0,90%,62%)'; ctx.font = 'bold 26px "Courier New"';
+  ctx.fillText('PULSE BROKEN', W/2, H*0.29);
+
+  ctx.font = 'bold 68px "Courier New"';
+  ctx.fillStyle = `hsl(${hue},100%,78%)`;
+  ctx.fillText(score, W/2, H*0.43);
+
+  ctx.font = '13px "Courier New"'; ctx.fillStyle = `hsl(${hue},45%,52%)`;
+  ctx.fillText(`BEST  ${hiScore}`,         W/2, H*0.51);
+  ctx.fillText(`TODAY  ${dailyBest}`,      W/2, H*0.57);
+  ctx.fillText(`SESSION  ${sessionCount}`, W/2, H*0.62);
+
+  if (goCanRetry) {
+    if (Math.sin(Date.now()/360) > 0) {
+      ctx.fillStyle = `hsl(${hue},100%,80%)`; ctx.font = 'bold 17px "Courier New"';
+      ctx.fillText('TAP TO RETRY', W/2, H*0.72);
+    }
+    // share button
+    const bx = W/2-80, by = H*0.79, bw = 160, bh = 34;
+    ctx.strokeStyle = `hsl(${hue},65%,52%)`; ctx.lineWidth = 1.5;
+    ctx.strokeRect(bx, by, bw, bh);
+    ctx.fillStyle = `hsl(${hue},65%,65%)`; ctx.font = '13px "Courier New"';
+    ctx.fillText('SHARE SCORE', W/2, by+21);
+  }
+}
+
+// ── Game loop ─────────────────────────────────────────────────────────────────
+function loop(ts) {
+  requestAnimationFrame(loop);
+  if (!lastTS) lastTS = ts;
+  const dt = Math.min((ts-lastTS)/1000, 0.05);
+  lastTS = ts;
+
+  if (state === 'playing') update(dt);
+  else if (state === 'gameover') {
+    goTimer += dt;
+    updateParticles(dt);
+    updateShake(dt);
+  }
+
+  ctx.save();
+  ctx.translate(shakeX, shakeY);
+
+  if (state === 'start') {
+    drawStart();
+  } else if (state === 'playing') {
+    ctx.fillStyle = bgCSS(score); ctx.fillRect(0,0,W,H);
+    // beat bloom
+    drawGrid(0.07, 2, 1);
+    drawGrid(1.0,  0, 0);
+    drawSpeedLines();
+    drawOrb();
+    drawParticles();
+    drawHUD();
+  } else {
+    drawGameOver();
+    drawParticles();
+  }
+
+  ctx.restore();
+}
+
+// ── Input ─────────────────────────────────────────────────────────────────────
+function onInput(e) {
+  e.preventDefault();
+
+  if (state === 'gameover' && goCanRetry) {
+    // check share hit
+    const cl = e.clientX || (e.touches && e.touches[0] && e.touches[0].clientX);
+    const ct = e.clientY || (e.touches && e.touches[0] && e.touches[0].clientY);
+    if (cl !== undefined) {
+      const rect = canvas.getBoundingClientRect();
+      const tx = (cl-rect.left)*(W/rect.width);
+      const ty = (ct-rect.top)*(H/rect.height);
+      const by = H*0.79;
+      if (tx>=W/2-80 && tx<=W/2+80 && ty>=by && ty<=by+34) { shareScore(); return; }
+    }
+    state = 'playing'; init();
+    return;
+  }
+  if (state === 'start')   { state = 'playing'; init(); return; }
+  if (state === 'playing') { jump(); }
+}
+
+canvas.addEventListener('pointerdown', onInput, {passive:false});
+document.addEventListener('keydown', e => {
+  if (e.code==='Space'||e.code==='Enter') { e.preventDefault(); onInput(e); }
+});
+
+// ── Share ─────────────────────────────────────────────────────────────────────
+function shareScore() {
+  const url  = `https://balinti.github.io/grid-pulse/?challenge=${score}`;
+  const text = `I survived ${score} pulses in GRID PULSE. Beat it.`;
+  if (navigator.share) {
+    navigator.share({title:'GRID PULSE', text, url}).catch(()=>{});
+  } else {
+    navigator.clipboard.writeText(`${text}\n${url}`)
+      .then(() => alert('Copied to clipboard!'))
+      .catch(() => prompt('Copy this link:', url));
+  }
+}
+
+// ── Challenge param ───────────────────────────────────────────────────────────
+window._challenge = parseInt(new URLSearchParams(location.search).get('challenge')) || 0;
+
+// ── Boot ──────────────────────────────────────────────────────────────────────
+loadStore();
+init();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
